@@ -1,0 +1,62 @@
+# 충남대 공지 자동 수집 (A 담당)
+# 정해진 시간마다 crawler.py를 실행해서 새 공지를 Supabase에 저장한다.
+# 시간은 UTC 기준이다. 한국 시간 = UTC + 9시간
+name: 공지 자동 수집
+
+on:
+  schedule:
+    - cron: "30 22 * * 0-4"       # 평일 07:30 KST  → 전체 게시판 (자주 + 가끔)
+    - cron: "7 0,2,4,6,8 * * 1-5" # 평일 09:07 ~ 17:07 KST, 2시간마다 → 자주 수집 게시판
+    - cron: "7 12 * * 1-5"        # 평일 21:07 KST → 자주 수집 게시판
+    - cron: "7 0,9 * * 0,6"       # 주말 09:07, 18:07 KST → 자주 수집 게시판
+  workflow_dispatch:              # Actions 탭에서 버튼으로 직접 실행
+    inputs:
+      scope:
+        description: "수집 범위"
+        type: choice
+        options: ["자주 수집 게시판 (priority 1)", "전체 게시판", "가끔 수집 게시판 (priority 2)"]
+        default: "자주 수집 게시판 (priority 1)"
+
+concurrency:                      # 앞선 수집이 끝나기 전에 다음 수집이 겹치지 않게
+  group: crawl
+  cancel-in-progress: false
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 라이브러리 설치
+        run: pip install requests==2.34.2 beautifulsoup4==4.15.0 "psycopg[binary]==3.2.3"
+
+      - name: 수집 범위 정하기
+        id: scope
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            case "${{ inputs.scope }}" in
+              "전체 게시판") echo "args=" >> "$GITHUB_OUTPUT" ;;
+              "가끔 수집 게시판 (priority 2)") echo "args=--priority 2" >> "$GITHUB_OUTPUT" ;;
+              *) echo "args=--priority 1" >> "$GITHUB_OUTPUT" ;;
+            esac
+          elif [ "${{ github.event.schedule }}" = "30 22 * * 0-4" ]; then
+            echo "args=" >> "$GITHUB_OUTPUT"
+          else
+            echo "args=--priority 1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 크롤러 실행
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "DATABASE_URL Secret이 없습니다. 저장소 Settings → Secrets에서 등록하세요." && exit 1
+          fi
+          python crawler.py ${{ steps.scope.outputs.args }}
