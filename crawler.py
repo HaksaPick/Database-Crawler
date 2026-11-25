@@ -154,15 +154,17 @@ def robots_allowed(url: str) -> bool:
     parts = urlparse(url)
     root = f"{parts.scheme}://{parts.netloc}"
     if root not in _robots_cache:
+        # requests로 읽어서 제한 시간(TIMEOUT)을 건다. (기본 robotparser는 시간 제한이 없어 오래 멈출 수 있음)
+        res = _session.get(root + "/robots.txt", timeout=TIMEOUT)   # 접속 실패 시 예외 → 이 사이트는 이번에 건너뜀
         rp = robotparser.RobotFileParser()
-        rp.set_url(root + "/robots.txt")
-        try:
-            rp.read()
-        except Exception:
-            rp = None  # robots.txt를 못 읽으면 허용으로 간주
+        if res.status_code == 200:
+            rp.parse(res.text.splitlines())
+        elif res.status_code in (401, 403):
+            rp.disallow_all = True      # robots.txt 접근 거부 → 수집 금지로 처리
+        else:
+            rp.allow_all = True         # robots.txt 없음(404 등) → 허용
         _robots_cache[root] = rp
-    rp = _robots_cache[root]
-    return True if rp is None else rp.can_fetch(USER_AGENT, url)
+    return _robots_cache[root].can_fetch(USER_AGENT, url)
 
 
 def fetch(url: str) -> str:
@@ -474,6 +476,14 @@ def crawl_site(conn, site, recheck_existing=False):
 MAX_NETWORK_FAILS = 3  # 연결 실패가 이만큼 연속되면 인터넷 상태를 확인
 
 
+MAX_UNREACHABLE = 5  # 인터넷은 되는데 학교 사이트 접속 실패가 이만큼 연속되면 차단으로 보고 중단
+
+
+def _is_unreachable(e) -> bool:
+    """시간 초과·연결 거부 등 사이트에 접속 자체가 안 되는 오류인지"""
+    return isinstance(e, (requests.ConnectionError, requests.Timeout))
+
+
 def _is_network_down(e) -> bool:
     """도메인 주소를 찾지 못하거나 연결 자체가 안 되는 오류인지"""
     text = str(e)
@@ -511,6 +521,7 @@ def crawl_all(site_ids=None, recheck_existing=False, db_path=None, priority=None
             sites = conn.execute("SELECT * FROM sites WHERE is_active ORDER BY site_id").fetchall()
 
         network_fail = 0  # 연속 '인터넷 연결 실패' 횟수
+        unreachable = 0   # 연속 '사이트 접속 실패' 횟수
         stop = False
         for site in sites:
             started = now_kst()
@@ -518,7 +529,7 @@ def crawl_all(site_ids=None, recheck_existing=False, db_path=None, priority=None
             try:
                 new_count, updated_count = crawl_site(conn, site, recheck_existing)
                 status, error = "success", None
-                network_fail = 0
+                network_fail = unreachable = 0
             except Exception as e:  # 한 사이트가 실패해도 나머지는 계속
                 conn.rollback()
                 new_count = updated_count = 0
@@ -533,6 +544,12 @@ def crawl_all(site_ids=None, recheck_existing=False, db_path=None, priority=None
                         stop = True
                 else:
                     network_fail = 0
+                unreachable = unreachable + 1 if _is_unreachable(e) else 0
+                if not stop and unreachable >= MAX_UNREACHABLE:
+                    print(f"\n[중단] 학교 사이트 {unreachable}곳에 연속으로 접속하지 못했습니다. "
+                          f"이 컴퓨터(서버)의 접속을 학교 사이트가 막고 있을 수 있습니다. "
+                          f"다른 네트워크(국내)에서 실행해 보세요.")
+                    stop = True
             finished = now_kst()
             conn.execute(
                 """INSERT INTO crawl_logs (site_id, started_at, finished_at, status,
