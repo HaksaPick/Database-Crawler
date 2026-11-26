@@ -382,7 +382,8 @@ def init_db(db_path=None, schema_path=None):
             conn.raw.executescript(Path(schema_path or SCHEMA_PATH).read_text(encoding="utf-8"))
         conn.execute("INSERT INTO users (user_id) VALUES (1) ON CONFLICT DO NOTHING")
         n = conn.execute("SELECT COUNT(*) FROM sites").fetchone()[0]
-        print(f"DB 준비 완료: {conn.where} (등록된 사이트 {n}개)")
+        active = conn.execute("SELECT COUNT(*) FROM sites WHERE is_active").fetchone()[0]
+        print(f"DB 준비 완료: {conn.where} (등록된 사이트 {n}개 중 수집 대상 {active}개)")
 
 
 def save_new_notice(conn, site_id, item, detail):
