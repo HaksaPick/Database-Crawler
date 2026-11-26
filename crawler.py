@@ -446,12 +446,18 @@ def crawl_site(conn, site, recheck_existing=False):
     if not items:
         raise ValueError("목록에서 공지를 찾지 못했습니다. HTML 구조를 확인하세요.")
 
+    # 이 게시판에 이미 저장된 공지를 한 번에 불러온다.
+    # (공지마다 DB에 따로 물어보면, 해외 서버(GitHub)에서는 왕복 시간이 쌓여 매우 느려짐)
+    existing = {
+        r["article_no"]: r for r in conn.execute(
+            "SELECT notice_id, article_no, title, content_hash, is_pinned FROM notices "
+            "WHERE site_id = ? AND article_no IN (" + ",".join("?" * len(items)) + ")",
+            (site["site_id"], *[it["article_no"] for it in items]),
+        ).fetchall()
+    }
+
     for item in items:
-        row = conn.execute(
-            "SELECT notice_id, title, content_hash, is_pinned FROM notices "
-            "WHERE site_id = ? AND article_no = ?",
-            (site["site_id"], item["article_no"]),
-        ).fetchone()
+        row = existing.get(item["article_no"])
 
         if row is None:
             detail = parse_detail(fetch(item["url"]), item["url"])
@@ -468,8 +474,10 @@ def crawl_site(conn, site, recheck_existing=False):
         elif bool(row["is_pinned"]) != item["is_pinned"]:
             conn.execute("UPDATE notices SET is_pinned = ? WHERE notice_id = ?",
                          (bool(item["is_pinned"]), row["notice_id"]))
-        conn.commit()
+        if row is None or recheck_existing:
+            conn.commit()   # 새로 저장한 공지는 바로 확정 (중간에 멈춰도 남도록)
 
+    conn.commit()
     return new_count, updated_count
 
 
