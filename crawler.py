@@ -322,6 +322,7 @@ class DB:
 
     def __init__(self, db_path=None):
         url = None if db_path else database_url()
+        self._url = url
         if url:
             import psycopg
             self.kind = "postgres"
@@ -359,20 +360,47 @@ class DB:
         self.raw.commit()
 
     def rollback(self):
-        self.raw.rollback()
+        try:
+            self.raw.rollback()
+        except Exception:
+            pass   # 연결이 끊긴 상태면 되돌릴 것도 없음
 
     def close(self):
-        self.raw.close()
+        try:
+            self.raw.close()
+        except Exception:
+            pass
+
+    @property
+    def lost(self) -> bool:
+        """Supabase 연결이 끊겼는지 (와이파이 끊김·절전 후 등)"""
+        return self.kind == "postgres" and (self.raw.closed or self.raw.broken)
+
+    def reconnect(self, tries=3, wait=10) -> bool:
+        """끊긴 Supabase 연결을 다시 맺는다. 성공하면 True"""
+        import psycopg
+        self.close()
+        for i in range(tries):
+            try:
+                self.raw = psycopg.connect(self._url, row_factory=self._row_factory)
+                print("  (DB 연결이 끊겨 다시 연결했습니다)")
+                return True
+            except psycopg.OperationalError:
+                if i < tries - 1:
+                    time.sleep(wait)
+        return False
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        if exc_type is None:
-            self.commit()
-        else:
-            self.rollback()
-        self.close()
+        try:
+            if exc_type is None and not self.lost:
+                self.commit()
+            else:
+                self.rollback()
+        finally:
+            self.close()
         return False
 
 
@@ -524,6 +552,20 @@ def internet_ok() -> bool:
         return False
 
 
+def write_log(conn, site, started, finished, status, new_count, updated_count, error):
+    """사이트 하나의 수집 결과를 crawl_logs에 남긴다"""
+    conn.execute(
+        """INSERT INTO crawl_logs (site_id, started_at, finished_at, status,
+                                   new_count, updated_count, error_message)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (site["site_id"], started, finished, status, new_count, updated_count, error),
+    )
+    if status == "success":
+        conn.execute("UPDATE sites SET last_crawled_at = ? WHERE site_id = ?",
+                     (finished, site["site_id"]))
+    conn.commit()
+
+
 def crawl_all(site_ids=None, recheck_existing=False, db_path=None, priority=None):
     """등록된 사이트(또는 지정한 사이트)를 수집하고 사이트별 결과를 돌려준다.
     priority=1이면 '자주 수집' 사이트만, 2면 '가끔 수집' 사이트만 (Supabase의 sites.priority)"""
@@ -573,16 +615,18 @@ def crawl_all(site_ids=None, recheck_existing=False, db_path=None, priority=None
                           f"다른 네트워크(국내)에서 실행해 보세요.")
                     stop = True
             finished = now_kst()
-            conn.execute(
-                """INSERT INTO crawl_logs (site_id, started_at, finished_at, status,
-                                           new_count, updated_count, error_message)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (site["site_id"], started, finished, status, new_count, updated_count, error),
-            )
-            if status == "success":
-                conn.execute("UPDATE sites SET last_crawled_at = ? WHERE site_id = ?",
-                             (finished, site["site_id"]))
-            conn.commit()
+
+            # DB 연결이 끊겼으면(와이파이 끊김·절전 등) 다시 연결하고 이어서 수집
+            if conn.lost and not conn.reconnect():
+                print("\n[중단] DB(Supabase) 연결이 끊겨 다시 연결하지 못했습니다. "
+                      "인터넷 연결을 확인한 뒤 다시 실행하세요. 이미 받은 공지는 저장되어 있습니다.")
+                break
+            try:
+                write_log(conn, site, started, finished, status, new_count, updated_count, error)
+            except Exception:
+                if not (conn.lost and conn.reconnect()):
+                    raise
+                write_log(conn, site, started, finished, status, new_count, updated_count, error)
             results.append({"site_id": site["site_id"], "status": status,
                             "new_count": new_count, "updated_count": updated_count,
                             "error_message": error})
