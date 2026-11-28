@@ -1,0 +1,17 @@
+# 비밀 정보 - 절대 올리지 않기
+.env
+
+# 로컬 데이터·실행 기록
+notice.db
+*.db
+crawl_log.txt
+sample_notices.json
+
+# 파이썬·노트북 임시 파일
+__pycache__/
+.ipynb_checkpoints/
+*.ipynb
+
+# 기타
+archive/
+Claude outputs/

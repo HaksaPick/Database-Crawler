@@ -167,6 +167,10 @@ def robots_allowed(url: str) -> bool:
     return _robots_cache[root].can_fetch(USER_AGENT, url)
 
 
+class LoginRequired(Exception):
+    """로그인해야 볼 수 있는 글 (학교 사이트가 로그인 화면으로 보냄)"""
+
+
 def fetch(url: str) -> str:
     global _last_request_at
     if not robots_allowed(url):
@@ -176,6 +180,8 @@ def fetch(url: str) -> str:
         time.sleep(wait)
     res = _session.get(url, timeout=TIMEOUT)
     _last_request_at = time.time()
+    if "/login" in urlparse(res.url).path:
+        raise LoginRequired(url)
     res.raise_for_status()
     if not res.encoding or res.encoding.lower() == "iso-8859-1":
         res.encoding = res.apparent_encoding
@@ -461,14 +467,21 @@ def crawl_site(conn, site, recheck_existing=False):
         row = existing.get(item["article_no"])
 
         if row is None:
-            detail = parse_detail(fetch(item["url"]), item["url"])
+            try:
+                detail = parse_detail(fetch(item["url"]), item["url"])
+            except LoginRequired:
+                print(f"  [건너뜀] 로그인이 필요한 글: {item['article_no']} {item['title'][:40]}")
+                continue
             if not detail["body_found"]:
                 print(f"  [주의] 본문 위치를 못 찾아 대비책으로 추출: {item['url']}")
             save_new_notice(conn, site["site_id"], item, detail)
             new_count += 1
             print(f"  + 신규 {item['article_no']} {item['title'][:40]}")
         elif recheck_existing:
-            detail = parse_detail(fetch(item["url"]), item["url"])
+            try:
+                detail = parse_detail(fetch(item["url"]), item["url"])
+            except LoginRequired:
+                continue
             if update_notice_if_changed(conn, row, item, detail):
                 updated_count += 1
                 print(f"  ~ 수정 {item['article_no']} {item['title'][:40]}")
@@ -573,7 +586,8 @@ def crawl_all(site_ids=None, recheck_existing=False, db_path=None, priority=None
             results.append({"site_id": site["site_id"], "status": status,
                             "new_count": new_count, "updated_count": updated_count,
                             "error_message": error})
-            print(f"  완료: 신규 {new_count}건, 수정 {updated_count}건")
+            if status == "success":
+                print(f"  완료: 신규 {new_count}건, 수정 {updated_count}건")
             if stop:
                 break
     return results
